@@ -126,7 +126,7 @@ fn test_parse_path_field() {
             ..
         } => {
             assert_eq!(default.as_ref().unwrap(), "~/config.toml");
-            assert_eq!(*must_exist, false);
+            assert!(!*must_exist);
         }
         _ => panic!("Expected path field type"),
     }
