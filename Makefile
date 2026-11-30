@@ -38,11 +38,11 @@ fmt-check:
 
 # Run clippy linter
 lint:
-	$(CARGO) clippy -- -D warnings
+	$(CARGO) clippy --all-targets --all-features -- -D warnings
 
 # Run clippy with all features
 lint-all:
-	$(CARGO) clippy --all-features -- -D warnings
+	$(CARGO) clippy --all-targets --all-features -- -D warnings
 
 # Check without building
 check:
@@ -56,12 +56,8 @@ check-all:
 example-dynamic:
 	$(CARGO) run --example dynamic_options
 
-# Run example: simple_config
-example-simple:
-	$(CARGO) run --example simple_config
-
 # Run all examples
-examples: example-dynamic example-simple
+examples: example-dynamic
 
 # Generate documentation
 doc:
@@ -118,7 +114,6 @@ help:
 	@echo "  check-all      - Check all targets"
 	@echo "  examples       - Run all examples"
 	@echo "  example-dynamic - Run dynamic_options example"
-	@echo "  example-simple  - Run simple_config example"
 	@echo "  doc            - Generate and open documentation"
 	@echo "  doc-build      - Generate documentation"
 	@echo "  install        - Install locally"
