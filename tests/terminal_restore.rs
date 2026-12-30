@@ -2,7 +2,7 @@
 
 use nix::pty::{openpty, Winsize};
 use nix::sys::signal::{kill, Signal};
-use nix::sys::termios::{tcgetattr, LocalFlags, Termios};
+use nix::sys::termios::{tcflow, tcgetattr, FlowArg, LocalFlags, Termios};
 use nix::unistd::Pid;
 use schema_tui::{SchemaParser, SchemaTUIBuilder};
 use std::fs::File;
@@ -45,6 +45,9 @@ fn child() {
     match mode.as_str() {
         "panic" => tui.on_change(|_, _| panic!("{PANIC_MESSAGE}")),
         "block" => tui.on_change(|_, _| block()),
+        "worker panic" => tui.on_change(|_, _| {
+            spawn(|| panic!("{PANIC_MESSAGE}")).join().unwrap_err();
+        }),
         _ => {}
     }
     tui.run().unwrap();
@@ -66,8 +69,17 @@ fn block() {
     sleep(Duration::from_secs(60));
 }
 
+struct KilledOnDrop(Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 struct Session {
-    child: Child,
+    child: KilledOnDrop,
     keyboard: File,
     terminal: OwnedFd,
     before: Termios,
@@ -92,6 +104,7 @@ impl Session {
             .stdout(pty.slave.try_clone().unwrap())
             .stderr(pty.slave.try_clone().unwrap())
             .spawn()
+            .map(KilledOnDrop)
             .unwrap();
         let keyboard = File::from(pty.master);
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -146,25 +159,31 @@ impl Session {
     }
 
     fn signal(&self, signal: Signal) {
-        kill(Pid::from_raw(self.child.id() as i32), signal).unwrap();
+        kill(Pid::from_raw(self.child.0.id() as i32), signal).unwrap();
     }
 
-    fn finish(mut self) -> (ExitStatus, String) {
+    fn wait_for_exit(&mut self) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.child.0.try_wait().unwrap() {
                 break status;
             }
-            if Instant::now() > deadline {
-                self.child.kill().unwrap();
-                panic!("the child did not exit: {}", self.text());
-            }
+            assert!(
+                Instant::now() < deadline,
+                "the child did not exit: {}",
+                self.text()
+            );
             sleep(Duration::from_millis(10));
         };
         let after = tcgetattr(&self.terminal).unwrap();
         assert_eq!(after.local_flags, self.before.local_flags);
         assert_eq!(after.input_flags, self.before.input_flags);
         assert_eq!(after.output_flags, self.before.output_flags);
+        status
+    }
+
+    fn finish(mut self) -> (ExitStatus, String) {
+        let status = self.wait_for_exit();
         drop(self.terminal);
         self.reader.join().unwrap();
         let text = String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned();
@@ -237,4 +256,28 @@ fn a_signal_restores_the_terminal_when_the_screen_opened_a_second_time() {
     session.signal(Signal::SIGTERM);
     let (status, _) = session.finish();
     assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+}
+
+#[test]
+fn a_signal_ends_the_process_while_terminal_output_is_stalled() {
+    let mut session = Session::start("idle");
+    tcflow(&session.terminal, FlowArg::TCOOFF).unwrap();
+    session.press("jjjj");
+    sleep(Duration::from_millis(500));
+    session.signal(Signal::SIGTERM);
+    let status = session.wait_for_exit();
+    assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+}
+
+#[test]
+fn a_panic_on_another_thread_leaves_the_running_screen_alone() {
+    let mut session = Session::start("worker panic");
+    session.press(" ");
+    session.wait_for(PANIC_MESSAGE);
+    session.wait_for("false");
+    assert!(session.is_raw());
+    assert!(!session.text().contains(LEAVE_ALTERNATE_SCREEN));
+    session.press("q");
+    let (status, _) = session.finish();
+    assert!(status.success());
 }
