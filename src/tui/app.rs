@@ -121,14 +121,18 @@ impl SchemaTUI {
     }
 
     pub fn run(&mut self) -> Result<()> {
-        let _session = TerminalSession::start()?;
+        let session = TerminalSession::start()?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        self.run_loop(&mut terminal)
+        self.run_loop(&session, &mut terminal)
     }
 
-    fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    fn run_loop(
+        &mut self,
+        session: &TerminalSession,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
         loop {
-            terminal.draw(|f| self.render(f))?;
+            session.draw_while_open(|| terminal.draw(|f| self.render(f)).map(|_| ()))?;
 
             if self.should_quit {
                 break;
