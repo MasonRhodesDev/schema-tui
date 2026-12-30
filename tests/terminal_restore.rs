@@ -3,7 +3,8 @@
 use nix::pty::{openpty, Winsize};
 use nix::sys::signal::{kill, Signal};
 use nix::sys::termios::{tcflow, tcgetattr, FlowArg, LocalFlags, Termios};
-use nix::unistd::Pid;
+use nix::sys::wait::{waitpid, WaitStatus};
+use nix::unistd::{fork, ForkResult, Pid};
 use schema_tui::{SchemaParser, SchemaTUI, SchemaTUIBuilder};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -69,6 +70,17 @@ fn child() {
             .join()
             .unwrap_err();
         }),
+        "forked exit" => tui.on_change(|_, _| {
+            let status = wait_for_forked_child(|| unsafe { libc::exit(7) });
+            assert!(matches!(status, WaitStatus::Exited(_, 7)));
+        }),
+        "forked abort" => tui.on_change(|_, _| {
+            let status = wait_for_forked_child(|| std::process::abort());
+            assert!(matches!(
+                status,
+                WaitStatus::Signaled(_, Signal::SIGABRT, _)
+            ));
+        }),
         "panic beside the screen" => {
             let (changed, wait_for_change) = channel();
             spawn(move || {
@@ -87,6 +99,13 @@ fn child() {
     }
     if mode == "linger" {
         block();
+    }
+}
+
+fn wait_for_forked_child(end: fn() -> !) -> WaitStatus {
+    match unsafe { fork() }.unwrap() {
+        ForkResult::Child => end(),
+        ForkResult::Parent { child } => waitpid(child, None).unwrap(),
     }
 }
 
@@ -326,4 +345,18 @@ fn a_double_panic_on_another_thread_restores_the_terminal_and_aborts() {
     assert_eq!(status.signal(), Some(Signal::SIGABRT as i32));
     let (_, after_restore) = text.split_once(LEAVE_ALTERNATE_SCREEN).unwrap();
     assert!(after_restore.contains(PANIC_MESSAGE), "{text}");
+}
+
+#[test]
+fn a_forked_child_that_ends_leaves_the_running_screen_alone() {
+    for mode in ["forked exit", "forked abort"] {
+        let mut session = Session::start(mode);
+        session.press(" ");
+        session.wait_for("false");
+        assert!(session.is_raw(), "{mode}");
+        assert!(!session.text().contains(LEAVE_ALTERNATE_SCREEN), "{mode}");
+        session.press("q");
+        let (status, _) = session.finish();
+        assert!(status.success(), "{mode}");
+    }
 }
