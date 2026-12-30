@@ -4,12 +4,13 @@ use nix::pty::{openpty, Winsize};
 use nix::sys::signal::{kill, Signal};
 use nix::sys::termios::{tcflow, tcgetattr, FlowArg, LocalFlags, Termios};
 use nix::unistd::Pid;
-use schema_tui::{SchemaParser, SchemaTUIBuilder};
+use schema_tui::{SchemaParser, SchemaTUI, SchemaTUIBuilder};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,30 +35,55 @@ const SCHEMA: &str = r#"{
     ]
 }"#;
 
+fn build_screen() -> SchemaTUI {
+    SchemaTUIBuilder::new()
+        .schema(SchemaParser::from_string(SCHEMA).unwrap())
+        .build()
+        .unwrap()
+}
+
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("second panic on purpose");
+    }
+}
+
 #[test]
 #[ignore = "runs as the child process of the other tests in this file"]
 fn child() {
     let mode = std::env::var(CHILD_MODE).unwrap();
-    let mut tui = SchemaTUIBuilder::new()
-        .schema(SchemaParser::from_string(SCHEMA).unwrap())
-        .build()
-        .unwrap();
+    let mut tui = build_screen();
     match mode.as_str() {
         "panic" => tui.on_change(|_, _| panic!("{PANIC_MESSAGE}")),
         "block" => tui.on_change(|_, _| block()),
         "worker panic" => tui.on_change(|_, _| {
             spawn(|| panic!("{PANIC_MESSAGE}")).join().unwrap_err();
         }),
+        "double worker panic" => tui.on_change(|_, _| {
+            spawn(|| {
+                let _second = PanicsOnDrop;
+                panic!("{PANIC_MESSAGE}");
+            })
+            .join()
+            .unwrap_err();
+        }),
+        "panic beside the screen" => {
+            let (changed, wait_for_change) = channel();
+            spawn(move || {
+                let mut tui = build_screen();
+                tui.on_change(move |_, _| changed.send(()).unwrap());
+                tui.run().unwrap();
+            });
+            wait_for_change.recv().unwrap();
+            panic!("{PANIC_MESSAGE}");
+        }
         _ => {}
     }
     tui.run().unwrap();
     if mode == "twice" {
-        SchemaTUIBuilder::new()
-            .schema(SchemaParser::from_string(SCHEMA).unwrap())
-            .build()
-            .unwrap()
-            .run()
-            .unwrap();
+        build_screen().run().unwrap();
     }
     if mode == "linger" {
         block();
@@ -280,4 +306,24 @@ fn a_panic_on_another_thread_leaves_the_running_screen_alone() {
     session.press("q");
     let (status, _) = session.finish();
     assert!(status.success());
+}
+
+#[test]
+fn a_panic_that_ends_the_process_beside_the_screen_restores_the_terminal() {
+    let mut session = Session::start("panic beside the screen");
+    session.press(" ");
+    let (status, text) = session.finish();
+    assert_eq!(status.code(), Some(101));
+    let (_, after_restore) = text.split_once(LEAVE_ALTERNATE_SCREEN).unwrap();
+    assert!(after_restore.contains(PANIC_MESSAGE), "{text}");
+}
+
+#[test]
+fn a_double_panic_on_another_thread_restores_the_terminal_and_aborts() {
+    let mut session = Session::start("double worker panic");
+    session.press(" ");
+    let (status, text) = session.finish();
+    assert_eq!(status.signal(), Some(Signal::SIGABRT as i32));
+    let (_, after_restore) = text.split_once(LEAVE_ALTERNATE_SCREEN).unwrap();
+    assert!(after_restore.contains(PANIC_MESSAGE), "{text}");
 }
