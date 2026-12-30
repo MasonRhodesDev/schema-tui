@@ -1,4 +1,4 @@
-use super::terminal::TerminalSession;
+use super::terminal::{ScreenOutput, TerminalSession};
 use super::theme::Theme;
 use super::widgets::*;
 use crate::options::OptionResolver;
@@ -15,7 +15,6 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io;
 
 type ChangeHandler = Box<dyn Fn(&str, &Value) + Send>;
 
@@ -122,14 +121,14 @@ impl SchemaTUI {
 
     pub fn run(&mut self) -> Result<()> {
         let session = TerminalSession::start()?;
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(ScreenOutput))?;
         self.run_loop(&session, &mut terminal)
     }
 
     fn run_loop(
         &mut self,
         session: &TerminalSession,
-        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        terminal: &mut Terminal<CrosstermBackend<ScreenOutput>>,
     ) -> Result<()> {
         loop {
             session.draw_while_open(|| terminal.draw(|f| self.render(f)).map(|_| ()))?;
