@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use nix::pty::{openpty, Winsize};
-use nix::sys::signal::{kill, Signal};
+use nix::sys::signal::{kill, signal, SigHandler, Signal};
 use nix::sys::termios::{tcflow, tcgetattr, FlowArg, LocalFlags, Termios};
 use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
@@ -21,6 +21,9 @@ const ENTER_ALTERNATE_SCREEN: &str = "\u{1b}[?1049h";
 const LEAVE_ALTERNATE_SCREEN: &str = "\u{1b}[?1049l";
 const SHOW_CURSOR: &str = "\u{1b}[?25h";
 const PANIC_MESSAGE: &str = "change handler panicked on purpose";
+const FORKED_CHILD: &str = "forked child ";
+const FORKED_CHILD_LIMIT: Duration = Duration::from_secs(5);
+const ENDING_SIGNALS: [Signal; 3] = [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT];
 const BLOCKED_MESSAGE: &str = "blocked on purpose";
 
 const SCHEMA: &str = r#"{
@@ -55,6 +58,9 @@ impl Drop for PanicsOnDrop {
 #[ignore = "runs as the child process of the other tests in this file"]
 fn child() {
     let mode = std::env::var(CHILD_MODE).unwrap();
+    for ending_signal in ENDING_SIGNALS {
+        unsafe { signal(ending_signal, SigHandler::SigDfl) }.unwrap();
+    }
     let mut tui = build_screen();
     match mode.as_str() {
         "panic" => tui.on_change(|_, _| panic!("{PANIC_MESSAGE}")),
@@ -81,6 +87,10 @@ fn child() {
                 WaitStatus::Signaled(_, Signal::SIGABRT, _)
             ));
         }),
+        "forked panic" => tui.on_change(|_, _| {
+            wait_for_forked_child(|| panic!("{PANIC_MESSAGE}"));
+        }),
+        "forked signals" => tui.on_change(|_, _| signals_end_forked_children()),
         "panic beside the screen" => {
             let (changed, wait_for_change) = channel();
             spawn(move || {
@@ -97,15 +107,61 @@ fn child() {
     if mode == "twice" {
         build_screen().run().unwrap();
     }
+    if mode == "forked signals later" {
+        signals_end_forked_children();
+    }
+    if mode == "forked screen" {
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                end_after(FORKED_CHILD_LIMIT);
+                build_screen().run().unwrap();
+                unsafe { libc::_exit(0) }
+            }
+            ForkResult::Parent { child } => {
+                println!("{FORKED_CHILD}{child}.");
+                let status = waitpid(child, None).unwrap();
+                assert!(matches!(
+                    status,
+                    WaitStatus::Signaled(_, Signal::SIGTERM, _)
+                ));
+            }
+        }
+    }
     if mode == "linger" {
         block();
     }
 }
 
+fn end_after(limit: Duration) {
+    unsafe { libc::alarm(limit.as_secs() as u32) };
+}
+
 fn wait_for_forked_child(end: fn() -> !) -> WaitStatus {
     match unsafe { fork() }.unwrap() {
-        ForkResult::Child => end(),
+        ForkResult::Child => {
+            end_after(FORKED_CHILD_LIMIT);
+            end()
+        }
         ForkResult::Parent { child } => waitpid(child, None).unwrap(),
+    }
+}
+
+fn signals_end_forked_children() {
+    for signal in ENDING_SIGNALS {
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                end_after(FORKED_CHILD_LIMIT);
+                sleep(Duration::from_secs(60));
+                unsafe { libc::_exit(0) }
+            }
+            ForkResult::Parent { child } => {
+                kill(child, signal).unwrap();
+                let status = waitpid(child, None).unwrap();
+                assert!(
+                    matches!(status, WaitStatus::Signaled(_, ended_by, _) if ended_by == signal)
+                );
+            }
+        }
     }
 }
 
@@ -192,6 +248,14 @@ impl Session {
         }
     }
 
+    fn wait_for_second_screen(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.text().matches(ENTER_ALTERNATE_SCREEN).count() < 2 || !self.is_raw() {
+            assert!(Instant::now() < deadline, "{}", self.text());
+            sleep(Duration::from_millis(10));
+        }
+    }
+
     fn is_raw(&self) -> bool {
         !tcgetattr(&self.terminal)
             .unwrap()
@@ -259,7 +323,7 @@ fn a_panic_restores_the_terminal_and_shows_its_message() {
 
 #[test]
 fn a_signal_restores_the_terminal_and_ends_the_process() {
-    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+    for signal in ENDING_SIGNALS {
         let session = Session::start("idle");
         session.signal(signal);
         let (status, _) = session.finish();
@@ -293,11 +357,7 @@ fn a_signal_restores_the_terminal_when_the_screen_opened_a_second_time() {
     let mut session = Session::start("twice");
     session.press("q");
     session.wait_for(LEAVE_ALTERNATE_SCREEN);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while session.text().matches(ENTER_ALTERNATE_SCREEN).count() < 2 || !session.is_raw() {
-        assert!(Instant::now() < deadline, "{}", session.text());
-        sleep(Duration::from_millis(10));
-    }
+    session.wait_for_second_screen();
     session.signal(Signal::SIGTERM);
     let (status, _) = session.finish();
     assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
@@ -349,14 +409,43 @@ fn a_double_panic_on_another_thread_restores_the_terminal_and_aborts() {
 
 #[test]
 fn a_forked_child_that_ends_leaves_the_running_screen_alone() {
-    for mode in ["forked exit", "forked abort"] {
+    for mode in [
+        "forked exit",
+        "forked abort",
+        "forked panic",
+        "forked signals",
+    ] {
         let mut session = Session::start(mode);
         session.press(" ");
         session.wait_for("false");
         assert!(session.is_raw(), "{mode}");
         assert!(!session.text().contains(LEAVE_ALTERNATE_SCREEN), "{mode}");
+        assert!(!session.text().contains(SHOW_CURSOR), "{mode}");
         session.press("q");
         let (status, _) = session.finish();
         assert!(status.success(), "{mode}");
     }
+}
+
+#[test]
+fn a_signal_ends_a_child_forked_after_the_screen_closed() {
+    let mut session = Session::start("forked signals later");
+    session.press("q");
+    let (status, _) = session.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn a_signal_restores_the_terminal_and_ends_a_forked_child_with_its_own_screen() {
+    let mut session = Session::start("forked screen");
+    session.press("q");
+    session.wait_for_second_screen();
+    session.wait_for(FORKED_CHILD);
+    let text = session.text();
+    let (_, after) = text.split_once(FORKED_CHILD).unwrap();
+    let child = after.split('.').next().unwrap().parse().unwrap();
+    kill(Pid::from_raw(child), Signal::SIGTERM).unwrap();
+    let (status, text) = session.finish();
+    assert!(status.success());
+    assert_eq!(text.matches(LEAVE_ALTERNATE_SCREEN).count(), 2);
 }
