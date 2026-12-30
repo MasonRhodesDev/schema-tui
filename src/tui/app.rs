@@ -944,3 +944,265 @@ impl SchemaTUI {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SchemaParser, SchemaTUIBuilder};
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    const SCHEMA: &str = r#"{
+        "version": "1.0",
+        "sections": [
+            {
+                "id": "general",
+                "title": "General",
+                "fields": [
+                    { "id": "enabled", "label": "Enabled", "description": "Toggle", "type": "boolean", "default": true, "ui_widget": "toggle" },
+                    { "id": "name", "label": "Name", "description": "Text", "type": "string", "default": "" },
+                    { "id": "size", "label": "Size", "description": "Whole number", "type": "number", "default": 1, "ui_widget": "number_input" },
+                    { "id": "ratio", "label": "Ratio", "description": "Decimal", "type": "float", "default": 1.0, "ui_widget": "number_input" },
+                    { "id": "device", "label": "Device", "description": "Choice", "type": "enum", "options_source": { "type": "static", "values": [] }, "ui_widget": "dropdown" },
+                    { "id": "file", "label": "File", "description": "Path", "type": "path", "default": "" }
+                ]
+            },
+            {
+                "id": "app_styles",
+                "title": "App styles",
+                "fields": [
+                    { "id": "overrides", "label": "Overrides", "description": "Text", "type": "string", "default": "" }
+                ]
+            }
+        ]
+    }"#;
+
+    const ENABLED: usize = 0;
+    const NAME: usize = 1;
+    const SIZE: usize = 2;
+    const RATIO: usize = 3;
+    const DEVICE: usize = 4;
+    const FILE: usize = 5;
+
+    struct Screen {
+        tui: SchemaTUI,
+        path: PathBuf,
+        _dir: TempDir,
+    }
+
+    impl Screen {
+        fn open(config: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, config).unwrap();
+            let tui = SchemaTUIBuilder::new()
+                .schema(SchemaParser::from_string(SCHEMA).unwrap())
+                .config_file(&path)
+                .unwrap()
+                .build()
+                .unwrap();
+            Self {
+                tui,
+                path,
+                _dir: dir,
+            }
+        }
+
+        fn focus(&mut self, field: usize) {
+            for _ in 0..field {
+                self.press(KeyCode::Down);
+            }
+        }
+
+        fn press(&mut self, code: KeyCode) {
+            self.tui
+                .handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+                .unwrap();
+        }
+
+        fn text(&mut self) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+            terminal.draw(|frame| self.tui.render(frame)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        }
+
+        fn file(&self) -> String {
+            std::fs::read_to_string(&self.path).unwrap()
+        }
+    }
+
+    #[test]
+    fn saving_one_setting_leaves_every_other_line_of_the_file_alone() {
+        let config = r#"# a note at the top
+[general]
+enabled = true # keep this note
+name = { first = "a", last = "b" }
+size = 2.5
+ratio = 2024-05-01T10:00:00Z
+device = ["one", "two"]
+file = 'C:\temp\new'
+extra = "not in the schema"
+
+[app_styles.overrides]
+obsidian = "editor"
+"com.apple.Notes" = "chat"
+
+[modules.kitty]
+limit = 3
+
+[[rules]]
+match = "x"
+"#;
+        let mut screen = Screen::open(config);
+
+        screen.press(KeyCode::Char(' '));
+
+        assert_eq!(
+            screen.file(),
+            config.replace("enabled = true", "enabled = false")
+        );
+    }
+
+    #[test]
+    fn a_table_with_a_dotted_key_survives_a_save() {
+        let config =
+            "[general]\nenabled = true\n\n[app_styles.overrides]\n\"com.apple.Notes\" = \"chat\"\n";
+        for _ in 0..32 {
+            let mut screen = Screen::open(config);
+
+            screen.press(KeyCode::Char(' '));
+
+            assert_eq!(
+                screen.file(),
+                config.replace("enabled = true", "enabled = false")
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_missing_from_the_file_is_added_beside_an_existing_table() {
+        let mut screen = Screen::open("[general.name]\nfirst = \"a\"\n");
+
+        screen.press(KeyCode::Char(' '));
+
+        let saved: toml::Value = toml::from_str(&screen.file()).unwrap();
+        assert_eq!(
+            saved,
+            toml::from_str("[general]\nenabled = false\nname = { first = \"a\" }\n").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_its_field_cannot_be_opened_for_editing() {
+        for (field, value) in [
+            (ENABLED, "\"yes\""),
+            (NAME, "{ first = \"a\" }"),
+            (NAME, "{}"),
+            (NAME, "[1, 2]"),
+            (NAME, "7"),
+            (SIZE, "2.5"),
+            (SIZE, "\"big\""),
+            (RATIO, "inf"),
+            (DEVICE, "[\"one\"]"),
+            (FILE, "{ dir = \"a\" }"),
+        ] {
+            let id = ["enabled", "name", "size", "ratio", "device", "file"][field];
+            let config = format!("[general]\n{id} = {value}\n");
+            let mut screen = Screen::open(&config);
+            screen.focus(field);
+
+            screen.press(KeyCode::Enter);
+            screen.press(KeyCode::Enter);
+
+            assert_eq!(screen.file(), config);
+            assert!(
+                screen
+                    .text()
+                    .contains(&format!("general.{id} cannot be edited here")),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_external_editor_does_not_open_a_value_that_is_not_text() {
+        let config = "[general]\nfile = { dir = \"a\" }\n";
+        let mut screen = Screen::open(config);
+        screen.focus(FILE);
+
+        screen.press(KeyCode::Char('e'));
+
+        assert_eq!(screen.file(), config);
+        assert!(screen.text().contains("general.file cannot be edited here"));
+    }
+
+    #[test]
+    fn confirming_a_field_without_a_change_keeps_the_file() {
+        let config = "[general]\nname = 2024-05-01\n";
+        let mut screen = Screen::open(config);
+        screen.focus(NAME);
+
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Enter);
+
+        assert_eq!(screen.file(), config);
+    }
+
+    #[test]
+    fn an_unfinished_number_is_not_saved_as_text() {
+        let config = "[general]\nsize = 4\n";
+        let mut screen = Screen::open(config);
+        screen.focus(SIZE);
+
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Backspace);
+        assert_eq!(screen.file(), config);
+
+        screen.press(KeyCode::Char('8'));
+        screen.press(KeyCode::Enter);
+        assert_eq!(screen.file(), "[general]\nsize = 8\n");
+    }
+
+    #[test]
+    fn an_empty_list_of_choices_does_not_erase_the_value() {
+        let config = "[general]\ndevice = \"usb\"\n";
+        let mut screen = Screen::open(config);
+        screen.focus(DEVICE);
+
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Enter);
+
+        assert_eq!(screen.file(), config);
+    }
+
+    #[test]
+    fn text_with_quotes_and_backslashes_reads_back_the_same() {
+        let mut screen = Screen::open("[general]\nname = 'a\\'\n");
+        screen.focus(NAME);
+
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Char('"'));
+        screen.press(KeyCode::Enter);
+
+        let saved: toml::Value = toml::from_str(&screen.file()).unwrap();
+        assert_eq!(saved["general"]["name"].as_str(), Some("a\\\""));
+    }
+
+    #[test]
+    fn a_file_that_stopped_parsing_is_reported_and_not_overwritten() {
+        let mut screen = Screen::open("[general]\nenabled = true\n");
+        std::fs::write(&screen.path, "[general\n").unwrap();
+
+        screen.press(KeyCode::Char(' '));
+
+        assert_eq!(screen.file(), "[general\n");
+        assert!(screen.text().contains("Could not save general.enabled"));
+    }
+}

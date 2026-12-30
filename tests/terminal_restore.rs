@@ -1,0 +1,240 @@
+#![cfg(unix)]
+
+use nix::pty::{openpty, Winsize};
+use nix::sys::signal::{kill, Signal};
+use nix::sys::termios::{tcgetattr, LocalFlags, Termios};
+use nix::unistd::Pid;
+use schema_tui::{SchemaParser, SchemaTUIBuilder};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex};
+use std::thread::{sleep, spawn, JoinHandle};
+use std::time::{Duration, Instant};
+
+const CHILD_MODE: &str = "SCHEMA_TUI_TEST_CHILD_MODE";
+const ENTER_ALTERNATE_SCREEN: &str = "\u{1b}[?1049h";
+const LEAVE_ALTERNATE_SCREEN: &str = "\u{1b}[?1049l";
+const SHOW_CURSOR: &str = "\u{1b}[?25h";
+const PANIC_MESSAGE: &str = "change handler panicked on purpose";
+const BLOCKED_MESSAGE: &str = "blocked on purpose";
+
+const SCHEMA: &str = r#"{
+    "version": "1.0",
+    "sections": [
+        {
+            "id": "general",
+            "title": "General",
+            "fields": [
+                { "id": "enabled", "label": "Enabled", "description": "Toggle", "type": "boolean", "default": true, "ui_widget": "toggle" }
+            ]
+        }
+    ]
+}"#;
+
+#[test]
+#[ignore = "runs as the child process of the other tests in this file"]
+fn child() {
+    let mode = std::env::var(CHILD_MODE).unwrap();
+    let mut tui = SchemaTUIBuilder::new()
+        .schema(SchemaParser::from_string(SCHEMA).unwrap())
+        .build()
+        .unwrap();
+    match mode.as_str() {
+        "panic" => tui.on_change(|_, _| panic!("{PANIC_MESSAGE}")),
+        "block" => tui.on_change(|_, _| block()),
+        _ => {}
+    }
+    tui.run().unwrap();
+    if mode == "twice" {
+        SchemaTUIBuilder::new()
+            .schema(SchemaParser::from_string(SCHEMA).unwrap())
+            .build()
+            .unwrap()
+            .run()
+            .unwrap();
+    }
+    if mode == "linger" {
+        block();
+    }
+}
+
+fn block() {
+    println!("{BLOCKED_MESSAGE}");
+    sleep(Duration::from_secs(60));
+}
+
+struct Session {
+    child: Child,
+    keyboard: File,
+    terminal: OwnedFd,
+    before: Termios,
+    output: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+impl Session {
+    fn start(mode: &str) -> Self {
+        let size = Winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = openpty(&size, None).unwrap();
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child", "--ignored", "--nocapture"])
+            .env(CHILD_MODE, mode)
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .stderr(pty.slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let keyboard = File::from(pty.master);
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let reader = spawn({
+            let mut screen = keyboard.try_clone().unwrap();
+            let output = Arc::clone(&output);
+            move || {
+                let mut chunk = [0; 4096];
+                while let Ok(count @ 1..) = screen.read(&mut chunk) {
+                    output.lock().unwrap().extend_from_slice(&chunk[..count]);
+                }
+            }
+        });
+        let session = Self {
+            child,
+            keyboard,
+            terminal: pty.slave,
+            before,
+            output,
+            reader,
+        };
+        session.wait_for("quit");
+        assert!(session.is_raw());
+        session
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    fn wait_for(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.text().contains(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "no {needle:?} in {}",
+                self.text()
+            );
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn is_raw(&self) -> bool {
+        !tcgetattr(&self.terminal)
+            .unwrap()
+            .local_flags
+            .intersects(LocalFlags::ICANON | LocalFlags::ECHO)
+    }
+
+    fn press(&mut self, key: &str) {
+        self.keyboard.write_all(key.as_bytes()).unwrap();
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill(Pid::from_raw(self.child.id() as i32), signal).unwrap();
+    }
+
+    fn finish(mut self) -> (ExitStatus, String) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                self.child.kill().unwrap();
+                panic!("the child did not exit: {}", self.text());
+            }
+            sleep(Duration::from_millis(10));
+        };
+        let after = tcgetattr(&self.terminal).unwrap();
+        assert_eq!(after.local_flags, self.before.local_flags);
+        assert_eq!(after.input_flags, self.before.input_flags);
+        assert_eq!(after.output_flags, self.before.output_flags);
+        drop(self.terminal);
+        self.reader.join().unwrap();
+        let text = String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned();
+        assert!(text.contains(ENTER_ALTERNATE_SCREEN));
+        assert!(text.contains(LEAVE_ALTERNATE_SCREEN));
+        assert!(text.rfind(SHOW_CURSOR) > text.rfind("\u{1b}[?25l"));
+        (status, text)
+    }
+}
+
+#[test]
+fn quitting_restores_the_terminal() {
+    let mut session = Session::start("idle");
+    session.press("q");
+    let (status, _) = session.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn a_panic_restores_the_terminal_and_shows_its_message() {
+    let mut session = Session::start("panic");
+    session.press(" ");
+    let (status, text) = session.finish();
+    assert!(!status.success());
+    let (_, after_restore) = text.split_once(LEAVE_ALTERNATE_SCREEN).unwrap();
+    assert!(after_restore.contains(PANIC_MESSAGE), "{text}");
+}
+
+#[test]
+fn a_signal_restores_the_terminal_and_ends_the_process() {
+    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+        let session = Session::start("idle");
+        session.signal(signal);
+        let (status, _) = session.finish();
+        assert_eq!(status.signal(), Some(signal as i32));
+    }
+}
+
+#[test]
+fn a_signal_ends_the_process_while_the_event_loop_is_blocked() {
+    let mut session = Session::start("block");
+    session.press(" ");
+    session.wait_for(BLOCKED_MESSAGE);
+    session.signal(Signal::SIGHUP);
+    let (status, _) = session.finish();
+    assert_eq!(status.signal(), Some(Signal::SIGHUP as i32));
+}
+
+#[test]
+fn a_signal_after_the_screen_closed_still_ends_the_process() {
+    let mut session = Session::start("linger");
+    session.press("q");
+    session.wait_for(LEAVE_ALTERNATE_SCREEN);
+    session.wait_for(BLOCKED_MESSAGE);
+    session.signal(Signal::SIGTERM);
+    let (status, _) = session.finish();
+    assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+}
+
+#[test]
+fn a_signal_restores_the_terminal_when_the_screen_opened_a_second_time() {
+    let mut session = Session::start("twice");
+    session.press("q");
+    session.wait_for(LEAVE_ALTERNATE_SCREEN);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.text().matches(ENTER_ALTERNATE_SCREEN).count() < 2 || !session.is_raw() {
+        assert!(Instant::now() < deadline, "{}", session.text());
+        sleep(Duration::from_millis(10));
+    }
+    session.signal(Signal::SIGTERM);
+    let (status, _) = session.finish();
+    assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+}
