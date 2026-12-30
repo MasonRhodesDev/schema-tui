@@ -90,7 +90,7 @@ impl Widget for Dropdown {
         }
 
         match key.code {
-            KeyCode::Enter => {
+            KeyCode::Enter if !self.options.is_empty() => {
                 self.state = WidgetState::Normal;
                 WidgetResult::Confirmed(self.get_value())
             }

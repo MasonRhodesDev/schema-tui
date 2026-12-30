@@ -1,4 +1,5 @@
-use serde_json::Value;
+use anyhow::{anyhow, Result};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 pub struct ConfigStore {
@@ -41,29 +42,30 @@ impl ConfigStore {
         Some(current)
     }
 
-    pub fn set_nested(&mut self, path: &str, value: Value) {
-        let parts: Vec<&str> = path.split('.').collect();
+    pub fn set_nested(&mut self, path: &str, value: Value) -> Result<()> {
+        let mut parts = path.split('.');
+        let first = parts.next().unwrap_or_default().to_string();
+        let mut parts: Vec<&str> = parts.collect();
+        let Some(leaf) = parts.pop() else {
+            self.values.insert(first, value);
+            return Ok(());
+        };
 
-        if parts.len() == 1 {
-            self.values.insert(path.to_string(), value);
-            return;
+        let mut table = Self::table_at(self.values.entry(first).or_insert(Value::Null), path)?;
+        for part in parts {
+            table = Self::table_at(table.entry(part).or_insert(Value::Null), path)?;
         }
+        table.insert(leaf.to_string(), value);
+        Ok(())
+    }
 
-        let mut current = self
-            .values
-            .entry(parts[0].to_string())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-
-        for part in &parts[1..parts.len() - 1] {
-            let obj = current.as_object_mut().unwrap();
-            current = obj
-                .entry(part.to_string())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    fn table_at<'a>(value: &'a mut Value, path: &str) -> Result<&'a mut Map<String, Value>> {
+        if value.is_null() {
+            *value = Value::Object(Map::new());
         }
-
-        if let Value::Object(obj) = current {
-            obj.insert(parts.last().unwrap().to_string(), value);
-        }
+        value
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("cannot set {path}: a parent of it is not a table"))
     }
 
     pub fn as_map(&self) -> &HashMap<String, Value> {

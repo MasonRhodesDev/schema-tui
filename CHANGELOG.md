@@ -23,7 +23,15 @@ All notable changes to this project will be documented in this file.
 - Public API with builder pattern
 - Environment variable expansion (~, $VAR, ${VAR})
 
+### Fixed
+- A save changes only the edited setting. Tables, lists, comments, and keys and sections outside the schema stay in the file
+- A field whose value does not fit its type no longer opens for editing, so the value cannot be erased
+- A table with a dotted key no longer causes a panic
+- The terminal is restored after an error and after a panic on the thread that runs the screen. On Unix it is also restored after a panic elsewhere that ends the process, a process exit, an abort, SIGHUP, SIGINT and SIGTERM. A panic on another thread that the process survives leaves the screen running, and so does the end of a forked child
+
 ### Changed
+- `ConfigStore::set_nested` returns an error when a parent of the path is not a table
+- A save no longer adds settings that are missing from the file with their default values
 - Widgets use Color::Reset by default to respect user's terminal theme
 
 ## [0.1.0] - Initial Release
