@@ -5,6 +5,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
@@ -14,6 +15,7 @@ struct Screen {
 }
 
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+static SCREEN_PROCESS: AtomicU32 = AtomicU32::new(0);
 static EXITS_WATCHED: Mutex<bool> = Mutex::new(false);
 
 pub(super) struct TerminalSession;
@@ -25,6 +27,7 @@ impl TerminalSession {
             thread: thread::current().id(),
             kept_reports: Vec::new(),
         });
+        SCREEN_PROCESS.store(std::process::id(), Ordering::Release);
         let session = Self;
         enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen)?;
@@ -92,7 +95,7 @@ fn watch_exits() -> Result<()> {
 
 #[cfg(unix)]
 mod process_end {
-    use super::{lock, restore, SCREEN};
+    use super::{lock, restore, SCREEN, SCREEN_PROCESS};
     use anyhow::{ensure, Result};
     use signal_hook::consts::{SIGABRT, SIGHUP, SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
@@ -126,12 +129,20 @@ mod process_end {
     }
 
     fn finish_abort() {
-        wait_until(ABORT_LIMIT, || RESTORED_FOR_ABORT.load(Ordering::Acquire));
+        if opened_the_screen() {
+            wait_until(ABORT_LIMIT, || RESTORED_FOR_ABORT.load(Ordering::Acquire));
+        }
         emulate_default_handler(SIGABRT).ok();
     }
 
     extern "C" fn restore_at_exit() {
-        restore_within_limit();
+        if opened_the_screen() {
+            restore_within_limit();
+        }
+    }
+
+    fn opened_the_screen() -> bool {
+        SCREEN_PROCESS.load(Ordering::Acquire) == std::process::id()
     }
 
     fn restore_within_limit() {
