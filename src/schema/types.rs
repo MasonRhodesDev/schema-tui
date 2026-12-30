@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigSchema {
@@ -100,6 +101,19 @@ pub enum FieldType {
         #[serde(default)]
         must_exist: bool,
     },
+}
+
+impl FieldType {
+    pub fn accepts(&self, value: &Value) -> bool {
+        match self {
+            FieldType::String { .. } | FieldType::Enum { .. } | FieldType::Path { .. } => {
+                value.is_string()
+            }
+            FieldType::Number { .. } => value.is_i64(),
+            FieldType::Float { .. } => value.is_number(),
+            FieldType::Boolean { .. } => value.is_boolean(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

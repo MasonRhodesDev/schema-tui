@@ -1,6 +1,6 @@
 use super::app::SchemaTUI;
 use super::theme::Theme;
-use crate::config::ConfigLoader;
+use crate::config::{ConfigLoader, ConfigStore};
 use crate::options::{OptionProvider, OptionResolver};
 use crate::schema::{ConfigSchema, SchemaParser};
 use anyhow::Result;
@@ -11,6 +11,7 @@ use std::path::Path;
 pub struct SchemaTUIBuilder {
     schema: Option<ConfigSchema>,
     initial_values: Option<HashMap<String, Value>>,
+    config: ConfigStore,
     option_providers: Vec<(String, Box<dyn OptionProvider>)>,
     theme: Theme,
     config_path: Option<std::path::PathBuf>,
@@ -21,6 +22,7 @@ impl SchemaTUIBuilder {
         Self {
             schema: None,
             initial_values: None,
+            config: ConfigStore::new(),
             option_providers: Vec::new(),
             theme: Theme::default(),
             config_path: None,
@@ -40,6 +42,7 @@ impl SchemaTUIBuilder {
 
     pub fn initial_values(mut self, values: HashMap<String, Value>) -> Self {
         self.initial_values = Some(values);
+        self.config = ConfigStore::new();
         self
     }
 
@@ -49,6 +52,7 @@ impl SchemaTUIBuilder {
         let config = ConfigLoader::from_toml_file_with_expansion(&path_buf, false)?;
         // Flatten nested structure to dot-notation keys for TUI
         self.initial_values = Some(config.as_flat_map());
+        self.config = config;
         self.config_path = Some(path_buf);
         Ok(self)
     }
@@ -72,7 +76,15 @@ impl SchemaTUIBuilder {
             .schema
             .ok_or_else(|| anyhow::anyhow!("Schema not provided"))?;
 
-        let initial_values = self.initial_values.unwrap_or_default();
+        let mut initial_values = self.initial_values.unwrap_or_default();
+        for section in &schema.sections {
+            for field in &section.fields {
+                let field_key = format!("{}.{}", section.id, field.id);
+                if let Some(value) = self.config.get_nested(&field_key) {
+                    initial_values.insert(field_key, value.clone());
+                }
+            }
+        }
 
         let mut option_resolver = OptionResolver::new();
         for (name, provider) in self.option_providers {

@@ -2,6 +2,7 @@ mod actions;
 mod app;
 mod builder;
 mod conditions;
+mod terminal;
 mod theme;
 mod widgets;
 

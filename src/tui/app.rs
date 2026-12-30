@@ -1,13 +1,10 @@
+use super::terminal::TerminalSession;
 use super::theme::Theme;
 use super::widgets::*;
 use crate::options::OptionResolver;
 use crate::schema::{ConfigSchema, FieldType, SchemaField, SchemaSection, UIWidget};
 use anyhow::Result;
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -124,19 +121,9 @@ impl SchemaTUI {
     }
 
     pub fn run(&mut self) -> Result<()> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
-
-        let result = self.run_loop(&mut terminal);
-
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        terminal.show_cursor()?;
-
-        result
+        let _session = TerminalSession::start()?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        self.run_loop(&mut terminal)
     }
 
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -214,7 +201,6 @@ impl SchemaTUI {
                         self.active_field = None;
                         // Remove widget from cache so it rebuilds with fresh value next time
                         self.active_widgets.remove(field_key);
-                        self.message = Some(format!("Saved {}", field_key));
                     }
                     WidgetResult::Cancelled => {
                         self.edit_mode = false;
@@ -222,8 +208,12 @@ impl SchemaTUI {
                         self.message = Some("Cancelled".to_string());
                     }
                     WidgetResult::Changed(value) => {
-                        // Live update
-                        self.fire_change(field_key, value);
+                        let is_complete = self
+                            .get_current_field()
+                            .is_some_and(|field| field.field_type.accepts(&value));
+                        if is_complete {
+                            self.fire_change(field_key, value);
+                        }
                     }
                     WidgetResult::Continue => {}
                 }
@@ -320,6 +310,9 @@ impl SchemaTUI {
 
     fn activate_current_field(&mut self) -> Result<()> {
         let field_key = self.get_current_field_key();
+        if self.refuse_uneditable_value(&field_key) {
+            return Ok(());
+        }
         let widget_type = self.get_current_field().map(|f| f.ui_widget);
 
         if let Some(wt) = widget_type {
@@ -367,14 +360,36 @@ impl SchemaTUI {
         Ok(())
     }
 
+    fn refuse_uneditable_value(&mut self, key: &str) -> bool {
+        let Some((field, value)) = self.get_current_field().zip(self.values.get(key)) else {
+            return false;
+        };
+        if field.field_type.accepts(value) {
+            return false;
+        }
+        let kind = match value {
+            Value::Object(_) => "a table",
+            Value::Array(_) => "a list",
+            Value::String(_) => "text",
+            Value::Number(_) => "a number",
+            Value::Bool(_) => "true or false",
+            Value::Null => "nothing",
+        };
+        self.message = Some(format!(
+            "{key} cannot be edited here because it holds {kind}. The file keeps it as it is."
+        ));
+        true
+    }
+
     fn fire_change(&mut self, key: &str, value: Value) {
+        if let Err(e) = self.save_config(key, &value) {
+            self.message = Some(format!("Could not save {key}: {e}"));
+            return;
+        }
+        self.message = Some(format!("Saved {key}"));
         self.values.insert(key.to_string(), value.clone());
 
         self.invalidate_dependent_fields(key);
-
-        if let Err(e) = self.save_config() {
-            eprintln!("Failed to save config: {}", e);
-        }
 
         for handler in &self.change_handlers {
             handler(key, &value);
@@ -404,15 +419,12 @@ impl SchemaTUI {
         }
     }
 
-    fn save_config(&self) -> Result<()> {
+    fn save_config(&self, key: &str, value: &Value) -> Result<()> {
         if let Some(ref path) = self.config_path {
             use crate::config::{ConfigSaver, ConfigStore};
 
-            // Convert flat map ("general.wallpaper") to nested structure
             let mut store = ConfigStore::new();
-            for (key, value) in &self.values {
-                store.set_nested(key, value.clone());
-            }
+            store.set_nested(key, value.clone())?;
 
             ConfigSaver::save_toml(&store, &self.schema, path)?;
         }
@@ -421,6 +433,9 @@ impl SchemaTUI {
 
     fn execute_external_editor_for_field(&mut self) -> Result<()> {
         let field_key = self.get_current_field_key();
+        if self.refuse_uneditable_value(&field_key) {
+            return Ok(());
+        }
         let current_value = self
             .values
             .get(&field_key)
@@ -452,7 +467,6 @@ impl SchemaTUI {
 
         if let Ok(Some(new_value)) = action.execute(&current_value) {
             self.fire_change(&field_key, Value::String(new_value.trim().to_string()));
-            self.message = Some(format!("Updated {} from external editor", field_key));
         } else {
             self.message = Some("External editor cancelled or no changes".to_string());
         }
