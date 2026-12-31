@@ -208,17 +208,10 @@ impl SchemaTUI {
                     WidgetResult::Cancelled => {
                         self.edit_mode = false;
                         self.active_field = None;
+                        self.active_widgets.remove(field_key);
                         self.message = Some("Cancelled".to_string());
                     }
-                    WidgetResult::Changed(value) => {
-                        let is_complete = self
-                            .get_current_field()
-                            .is_some_and(|field| field.field_type.accepts(&value));
-                        if is_complete {
-                            self.fire_change(field_key, value);
-                        }
-                    }
-                    WidgetResult::Continue => {}
+                    WidgetResult::Changed(_) | WidgetResult::Continue => {}
                 }
             }
         }
@@ -1185,6 +1178,45 @@ match = "x"
         screen.press(KeyCode::Char('8'));
         screen.press(KeyCode::Enter);
         assert_eq!(screen.file(), "[general]\nsize = 8\n");
+    }
+
+    #[test]
+    fn typed_text_is_saved_only_when_it_is_confirmed() {
+        for (field, before, after) in [
+            (NAME, "name = \"/tmp/a\"", "name = \"/tmp/7\""),
+            (FILE, "file = \"/tmp/a\"", "file = \"/tmp/7\""),
+            (SIZE, "size = 41", "size = 47"),
+            (RATIO, "ratio = 0.2", "ratio = 0.7"),
+        ] {
+            let config = format!("[general]\n{before}\n");
+            for (end, saved) in [(KeyCode::Esc, before), (KeyCode::Enter, after)] {
+                let mut screen = Screen::open(&config);
+                screen.focus(field);
+
+                screen.press(KeyCode::Enter);
+                screen.press(KeyCode::Backspace);
+                screen.press(KeyCode::Char('7'));
+                assert_eq!(screen.file(), config);
+                screen.press(end);
+
+                assert_eq!(screen.file(), format!("[general]\n{saved}\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_edit_starts_again_from_the_saved_value() {
+        let config = "[general]\nname = \"a\"\n";
+        let mut screen = Screen::open(config);
+        screen.focus(NAME);
+
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Char('b'));
+        screen.press(KeyCode::Esc);
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Enter);
+
+        assert_eq!(screen.file(), config);
     }
 
     #[test]

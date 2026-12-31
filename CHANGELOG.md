@@ -24,6 +24,7 @@ All notable changes to this project will be documented in this file.
 - Environment variable expansion (~, $VAR, ${VAR})
 
 ### Fixed
+- An edit is saved when it is confirmed with Enter. Before, every key was saved and Esc kept the half-typed value
 - A save changes only the edited setting. Tables, lists, comments, and keys and sections outside the schema stay in the file
 - A field whose value does not fit its type no longer opens for editing, so the value cannot be erased
 - A table with a dotted key no longer causes a panic
