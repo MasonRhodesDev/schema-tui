@@ -208,17 +208,10 @@ impl SchemaTUI {
                     WidgetResult::Cancelled => {
                         self.edit_mode = false;
                         self.active_field = None;
+                        self.active_widgets.remove(field_key);
                         self.message = Some("Cancelled".to_string());
                     }
-                    WidgetResult::Changed(value) => {
-                        let is_complete = self
-                            .get_current_field()
-                            .is_some_and(|field| field.field_type.accepts(&value));
-                        if is_complete {
-                            self.fire_change(field_key, value);
-                        }
-                    }
-                    WidgetResult::Continue => {}
+                    WidgetResult::Changed(_) | WidgetResult::Continue => {}
                 }
             }
         }
